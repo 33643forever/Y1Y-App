@@ -78,6 +78,5 @@ if [[ "$preview" == false ]]; then
 fi
 hdiutil verify "$image"
 
-(cd "$scratch" && shasum -a 256 "$name.dmg" > "$name.dmg.sha256")
-mv "$image" "$scratch/$name.dmg.sha256" "$output/"
+mv "$image" "$output/"
 printf '\nCreated %s\n' "$output/$name.dmg"

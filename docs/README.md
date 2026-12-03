@@ -8,4 +8,4 @@
 | [架构说明](ARCHITECTURE.md) | 选区读取、快捷键和窗口会话 |
 | [更新记录](CHANGELOG.md) | 已实现的功能及版本变化 |
 | [路线图](ROADMAP.md) 和 [待办](TODO.md) | 后续工作和已知问题 |
-| [发布说明](RELEASING.md) | macOS 安装包的构建、签名和校验 |
+| [发布说明](RELEASING.md) | macOS 安装包的构建和发布 |
