@@ -1,178 +1,106 @@
 # Architecture
 
+本文档描述当前仓库源码的实际架构与数据流。
+
 ## 模块关系图
 
 ```mermaid
 flowchart TD
-    Hotkey["GlobalHotkeyManager"] --> Selection["SelectionReader"]
-    Selection --> App["AppDelegate"]
-    App --> PanelManager["FloatingPanelManager"]
+    App["Y1YApp / AppDelegate"] --> Hotkey["GlobalHotkeyManager (Carbon + Fn EventTap)"]
+    App --> Panels["FloatingPanelManager"]
+    App --> Voice["VoiceDictationCoordinator"]
+    App --> SettingsUI["SettingsView"]
 
-    PanelManager --> SessionA["PanelSession A"]
-    PanelManager --> SessionB["PanelSession B"]
-    PanelManager --> Geometry["PanelGeometryService"]
-    PanelManager --> OutsideClick["OutsideClickMonitor"]
-
-    SessionA --> PanelA["KeyablePanel + NSHostingView"]
-    SessionA --> AI["AIService"]
-    AI --> Chat["OpenAI / OpenRouter API"]
-    AI --> Markdown["MarkdownRenderStore"]
+    Hotkey -->|划词热键| Selection["SelectionReader (AX / ⌘C Fallback)"]
+    Selection --> Panels
+    Panels --> Session["PanelSession (独立 AIService)"]
+    Panels --> Geometry["PanelGeometryService / CascadePlacement"]
+    Panels --> Outside["OutsideClickMonitor"]
+    Session --> PanelCtrl["FloatingPanelController (KeyablePanel)"]
+    PanelCtrl --> PromptUI["PresetPromptView"]
+    PromptUI --> AI["AIService (SSE Streaming)"]
+    PromptUI --> Markdown["MarkdownRenderStore (75ms 节流)"]
     Markdown --> Parser["swift-markdown"]
 
-    SessionA.phase --> Resize["PanelResizeCapability"]
-    SessionA.pinState --> Level["PanelWindowLevelPolicy"]
-    SessionA.pinState --> PinUI["PanelPinButton"]
+    Hotkey -->|听写热键| Voice
+    Voice --> Recorder["AudioRecorder (16kHz WAV)"]
+    Voice --> LocalASR["LocalSpeechTranscriber (SFSpeechRecognizer)"]
+    Voice --> RemoteASR["TranscriptionService (/audio/transcriptions)"]
+    Voice --> AI
+    Voice --> Overlay["VoiceStatusOverlayController"]
+    Voice --> Injector["TextInjector (CGEvent Unicode)"]
 
-    SettingsUI["SettingsView"] --> AccountVM["OpenRouterAccountViewModel"]
+    SettingsUI --> SettingsMgr["SettingsManager"]
+    SettingsUI --> AccountVM["OpenRouterAccountViewModel"]
     AccountVM --> AccountClient["OpenRouterAccountClient"]
     AccountVM --> Cache["BalanceCacheStore"]
-
-    SettingsManager --> Defaults["UserDefaults"]
-    SettingsManager --> Keychain["Keychain"]
+    SettingsMgr --> Defaults["UserDefaults"]
+    SettingsMgr --> Keychain["KeychainHelper"]
 ```
+
+---
 
 ## 核心流程
 
-### 1. 应用启动
+### 1. 应用启动与热键注册
 
-```swift
-@main struct Y1YApp  // SwiftUI App
-  └─ @NSApplicationDelegateAdaptor AppDelegate
-       ├─ NSApp.setActivationPolicy(.accessory)  // 菜单栏应用
-       ├─ setupStatusBar()                       // 状态栏图标 + 菜单
-       ├─ setupHotkey()                          // Carbon ⌘E 注册
-       └─ checkAccessibilityPermission()         // 辅助功能权限检查
-```
+- `Y1YApp` 通过 `@NSApplicationDelegateAdaptor(AppDelegate.self)` 托管生命周期，设置 `NSApp.setActivationPolicy(.accessory)`，仅展示菜单栏图标。
+- `AppDelegate` 启动后注册状态栏菜单、请求辅助功能权限，并通过 Combine 监听 `SettingsManager.shared` 的 `$selectionHotkeyConfig`、`$voiceDictationProfiles`、`$isRecordingHotkey`；每当配置变更或结束录制按键时重建 `GlobalHotkeyManager`。
+- `GlobalHotkeyManager` 同时维护：
+  - **Carbon HotKey**：支持按下（`kEventHotKeyPressed`）与松开（`kEventHotKeyReleased`），支撑听写的按住说话（Push-to-Talk）。
+  - **CGEvent Tap（`.flagsChanged`）**：监听独立 `Fn` 键并拦截事件，避免弹出系统地球仪/表情面板，在听写场景下作为切换开关（`toggleRecording`）。
 
-### 2. 用户唤起浮窗
+### 2. 划词唤起与多窗口管理
 
-```text
-用户按下 ⌘E
-  → GlobalHotkeyManager Carbon callback
-    → AppDelegate.handleHotkeyTriggered()
-      → SelectionReader.getSelectedText()  // 模拟 ⌘C 读取
-        → FloatingPanelManager.show(at:with:)
-          → 创建 PanelSession (含独立 AIService)
-          → 创建 FloatingPanelController (含 KeyablePanel)
-          → CascadePlacementService 计算新窗口位置
-          → panel.makeKeyAndOrderFront()
-```
+1. 触发划词热键后，`AppDelegate.handleHotkeyTriggered()` 检查辅助功能权限并调用 `SelectionReader.getSelectedText`。
+2. `SelectionReader` 先查当前焦点元素的 `kAXSelectedTextAttribute`；若不支持则快照系统剪贴板、模拟 `⌘C`、轮询 `pasteboard.changeCount`（最多 20 次 × 20ms）后还原剪贴板。
+3. `FloatingPanelManager.show(at:with:)` 创建独立 `PanelSession` 与 `FloatingPanelController`，由 `PanelCascadePlacementService` 按 `24pt` 步长错开已有窗口。
+4. **阶段切换**：
+   - `.promptList`：固定宽 `210pt` 紧凑卡片（高度上限 `300pt`），不可缩放。
+   - `.response`：通过 `PanelResizeCapability` 开启缩放，尺寸受 `PanelGeometryService` 限制（最小 `380×360pt`，理论最大 `1900×1800pt` 且不超过当前主屏幕 `visibleFrame`），拖拽结束时通过 `PanelSizePersistenceCoordinator` 记忆尺寸。
+5. **置顶与外部关闭**：固定（`.pinned`）窗口层级设为 `.floating`；点击应用外部或切换前台应用时，`OutsideClickMonitor` 触发 `processOutsideClick()` 仅关闭 `.unpinned` 窗口。
 
-### 3. AI 流式回复
+### 3. AI 流式回复与 Markdown 渲染
 
-```text
-用户点击提示词
-  → PresetPromptView.triggerPrompt()
-    → onPhaseChange(.response)        // 窗口切换到回复模式
-    → AIService.sendRequest()
-      → cancel() 取消旧任务
-      → isLoading = true
-      → Task { streamChat() }
-        → URLRequest POST /chat/completions (stream: true)
-        → SSE 行流处理:
-          for try await line in bytes.lines:
-            → 解析 delta.content / delta.reasoning
-            → await MainActor.run 更新 responseText/reasoningText
-            → PresetPromptView.onChange(of: aiService.responseText)
-              → MarkdownRenderStore.update(source:)
-                  → 75ms 节流后后台解析 Markdown
-                  → 发布 snapshot
-            → 如果 scrollCoordinator.shouldFollowNewContent
-              → proxy.scrollTo("bottom")
-        → [DONE] 或流结束
-        → isLoading = false
-        → MarkdownRenderStore.finish()  // 最终解析
-```
+1. `PresetPromptView` 触发提示词后切换到 `.response`，调用会话独立的 `AIService.sendRequest(...)`。
+2. `AIService` 向 `<baseURL>/chat/completions` 发起 `stream: true` 的 POST 请求（`timeoutInterval = 30s`），读取 `URLSession.AsyncBytes.lines` 解析 `delta.content` 与 `delta.reasoning` / `delta.reasoning_content`。
+3. `MarkdownRenderStore` 接收 `responseText` 变化，以 `75ms` 节流在后台 `Task.detached` 使用 `swift-markdown` 解析语法树，结合递增 `revision` 丢弃过时任务。
+4. 流式输出未结束前，`MarkdownStreamingFallbackPolicy` 检测未闭合代码块围栏、强调符号与链接，未闭合时降级为纯文本以消除抖动；流结束调用 `finish()` 立即完成最终渲染。
+5. `ResponseScrollCoordinator` 保障用户滚动优先：用户向上滚动距底部 `≥ 24pt` 暂停自动滚动，回到底部 `≤ 8pt` 内恢复跟随。
 
-### 4. 多窗口固定
+### 4. 语音听写流水线
 
-```text
-窗口 A 固定 (pinState = .pinned)
-  → PanelWindowLevelPolicy: window.level = .floating
-  → OutsideClickMonitor 跳过该窗口
+1. 触发听写 Profile 热键后，`VoiceDictationCoordinator` 校验辅助功能权限并记录当前前台目标应用 `targetApplication`。
+2. 同步启动 `LocalSpeechTranscriber`（`SFSpeechRecognizer(locale: "zh-CN")`，`requiresOnDeviceRecognition = true`）与 `AudioRecorder`（`AVAudioEngine` 采集音频并实时转换为 `16kHz / 单声道 / Int16` WAV，同时把 PCM Buffer 传给本地识别器）。
+3. 停止录音后，先等待端侧识别结果（最多 `3s` 超时）；若无有效结果则回退到 `TranscriptionService.transcribe` 请求 `<baseURL>/audio/transcriptions`（`api.openai.com` 走 `multipart/form-data`，其他地址走 JSON `input_audio` Base64）。
+4. 使用 `AIService.polishTranscript(...)`（关闭推理模式）按当前 Profile 的 `polishingPrompt` 润色文本。
+5. 若开启 `voicePreviewEnabled`，在底部悬浮状态条展示预览确认框；确认后（或未开启预览时直接）激活原目标应用并等待 `200ms`，由 `TextInjector` 逐字符发送 `CGEvent` Unicode 按键事件（每字符间隔 `2ms`）完成输入。
 
-用户再次按 ⌘E
-  → FloatingPanelManager 创建新 PanelSession B
-  → CascadePlacementService 计算不与 A 重叠的位置
-  → 窗口 B 显示，独立于 A
+---
 
-用户点击窗口外部
-  → OutsideClickMonitor 回调
-    → FloatingPanelManager.processOutsideClick()
-      → 只关闭 pinState == .unpinned 的窗口
-```
+## 状态管理概览
 
-### 5. 窗口尺寸约束
+| 组件 | 关键状态属性 | 说明 |
+| --- | --- | --- |
+| `AIService` | `responseText` / `reasoningText` / `isLoading` / `isReasoning` / `errorMessage` | 单个浮窗会话的请求状态与流式内容 |
+| `PanelSession` | `phase` (`.promptList` / `.response`), `pinState` (`.unpinned` / `.pinned`) | 单个浮窗的阶段、置顶状态与生命周期 |
+| `MarkdownRenderStore` | `snapshot` (`source`, `topLevelBlockCount`, `isFinal`, `presentationMode`) | 节流解析快照与降级模式 |
+| `OpenRouterAccountViewModel` | `state` (`connection`, `balance`, `isStale`, `balanceErrorMessage`) | OpenRouter `/key` 连接检查与 `/credits` 余额 |
+| `VoiceDictationCoordinator` | `VoiceStatusOverlayController` (`recording` / `transcribing` / `polishing` / `preview` / `inserting` / `error`) | 听写流程阶段与底部悬浮反馈 |
 
-```text
-窗口尺寸变化 (拖拽缩放 / 移动 / 屏幕变化)
-  → windowDidEndLiveResize / windowDidMove / screenParametersDidChange
-    → PanelGeometryService.constrainedFrame()
-      → 最小尺寸: 380 × 360 pt
-      → 理论最大: 1_900 × 1_800 pt (最小值的五倍)
-      → 实际最大: min(理论, 屏幕 visibleFrame)
-      → 位置约束在 visibleFrame 内
-    → panel.setFrame(correctedFrame)
-    → sizePersistence.recordUserResize()  // 仅记录回复阶段手动缩放
-```
+---
 
-## 状态管理
+## 持久化存储设计
 
-### AIService 状态
-
-| @Published 属性 | 含义 |
-|---|---|
-| `responseText` | 已累积的回复内容 |
-| `reasoningText` | 已累积的推理内容（如开启推理模式） |
-| `isLoading` | 请求是否进行中 |
-| `isReasoning` | 是否正在接收推理内容 |
-| `errorMessage` | 错误信息（成功时为 nil） |
-
-### PanelSession 状态
-
-| @Published 属性 | 含义 |
-|---|---|
-| `phase` | `.promptList` 或 `.response` |
-| `pinState` | `.unpinned` 或 `.pinned` |
-
-### MarkdownRenderStore 状态
-
-| @Published 属性 | 含义 |
-|---|---|
-| `snapshot.source` | 已解析的源文本 |
-| `snapshot.topLevelBlockCount` | 顶层块级节点数 |
-| `snapshot.isFinal` | 是否为最终版本 |
-| `snapshot.presentationMode` | `.markdown` 或 `.plainText` |
-
-### OpenRouterAccountState 状态
-
-| 字段 | 含义 |
-|---|---|
-| `connection` | `.idle` / `.loading` / `.connected` / `.disconnected(message:)` |
-| `balance` | 余额快照（金额 + 更新时间 + 作用域） |
-| `isStale` | 当前数据是否为历史缓存 |
-| `balanceErrorMessage` | 余额获取错误信息 |
-
-## 持久化设计
-
-| 数据 | 存储位置 | 键/方式 |
-|---|---|---|
-| API Key | Keychain | `apiKey` |
-| API Base URL | UserDefaults | `apiBaseURL` |
-| Model Name | UserDefaults | `modelName` |
-| Enable Reasoning | UserDefaults | `enableReasoning` |
-| Favorite Models | UserDefaults | `favoriteModels` |
-| Custom Prompts | UserDefaults | `customPrompts` (JSON) |
-| Hotkey Config | UserDefaults | `hotkeyConfig` (JSON) |
-| Response Panel Width | UserDefaults | `responsePanelWidth` |
-| Response Panel Height | UserDefaults | `responsePanelHeight` |
-| Balance Amount Cache | UserDefaults | `openRouterBalanceAmount` |
-| Balance Update Time | UserDefaults | `openRouterBalanceUpdatedAt` |
-| Balance Scope | UserDefaults | `openRouterBalanceScope` |
-
-### 不持久化的数据
-
-- 窗口位置（每次从鼠标位置开始）
-- 固定状态（每次重新创建时默认为 unpinned）
-- AI 回复内容（会话级内存）
-- Markdown 语法树（会话级内存）
+| 数据 | 存储位置 | 键名 / 方式 |
+| --- | --- | --- |
+| API Key | Keychain | Service: `app.y1y.desktop.credentials`, Account: `apiKey` |
+| API 基础地址 | `UserDefaults` | `apiBaseURL`（默认 `https://api.openai.com/v1`） |
+| 当前模型 / 收藏模型 | `UserDefaults` | `modelName`、`favoriteModels` |
+| 推理开关 | `UserDefaults` | `enableReasoning` |
+| 划词提示词列表 | `UserDefaults` | `customPrompts`（JSON） |
+| 划词全局快捷键 | `UserDefaults` | `selectionHotkeyConfig`（JSON，兼容迁移旧键 `hotkeyConfig`） |
+| 听写多套配置 | `UserDefaults` | `voiceDictationProfiles`（JSON，兼容迁移旧键） |
+| 听写插入前预览 | `UserDefaults` | `voicePreviewEnabled` |
+| 回复浮窗尺寸 | `UserDefaults` | `responsePanelWidth`、`responsePanelHeight` |
+| OpenRouter 余额缓存 | `UserDefaults` | `openRouterBalanceSnapshot`（按 Host + API Key SHA-256 隔离） |
