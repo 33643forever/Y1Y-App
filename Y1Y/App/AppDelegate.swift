@@ -25,6 +25,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         checkAccessibilityPermission()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let statusItem, !statusItem.isVisible else { return true }
+        statusItem.isVisible = true
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         hotkeyManager?.stop()
         voiceDictation.cancel()
@@ -32,6 +38,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.behavior = .removalAllowed
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "text.cursor", accessibilityDescription: "Y1Y")
         }
